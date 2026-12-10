@@ -81,6 +81,25 @@ netlify/functions
 
 Netlify should also read `netlify.toml` automatically.
 
+## Display styles
+
+Wall Mode can be shown in nine styles, chosen from **Display** in the header
+(or press `D`; `[` and `]` step through them). Every style uses the same live
+aircraft list, selection, watch area and 15-second polling as the original.
+
+Classic (original) · Split-Flap · LED Matrix · Travel Poster · Radar Scope ·
+Flight Board · Cockpit · Blueprint · Live Map
+
+- The chosen style is remembered in this browser.
+- **Kiosk** goes full screen where the browser allows it and keeps the screen
+  awake via the Wake Lock API when supported. Exit with Esc or the small Exit
+  button that appears when you tap or move the mouse.
+- Auto-cycling of styles is off by default and never changes the selected flight.
+- Missing data is labelled, never estimated. Stale (no successful update for
+  45 s), feed error and offline states are shown on every style.
+- Blueprint specs come from a small table of published base-variant figures in
+  `src/lib/aircraftSpecs.js`; other types show "not on file".
+
 ## Put it on monitor 3
 
 1. Open the deployed Netlify URL.

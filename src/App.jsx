@@ -1,10 +1,23 @@
-import React, { Suspense, lazy, useCallback, useEffect, useMemo, useState } from "react";
+import React, { Suspense, lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { getAirlineIdentity } from "./lib/airlines.js";
 import { formatRoute, formatRouteDetail, getRouteForAircraft } from "./lib/routeResolver.js";
 import { getAircraftIconLabel, getAircraftIconPath } from "./lib/aircraftIcons.js";
 import "./styles.css";
+import "./display/display.css";
+import DisplayPicker from "./display/DisplayPicker.jsx";
+import { DISPLAY_MODES, modeLabel } from "./display/shared.jsx";
+import {
+  exitFullscreen,
+  fullscreenSupported,
+  isFullscreen,
+  requestFullscreen,
+  useIdle,
+  usePrefersReducedMotion,
+  useWakeLock,
+} from "./display/hooks.js";
 
 const RadarMap = lazy(() => import("./RadarMap.jsx"));
+const DisplayStage = lazy(() => import("./display/DisplayStage.jsx"));
 
 const DEFAULT_CENTER = {
   label: "PDX",
@@ -20,6 +33,31 @@ const LIVE_ATC_HOME_URL = "https://www.liveatc.net/";
 const HIDE_GROUND_STORAGE_KEY = "flightop.hideGroundAircraft";
 const MONITOR_AREA_STORAGE_KEY = "flightop.monitorArea";
 const FOLLOW_TARGET_STORAGE_KEY = "flightop.followTarget";
+const DISPLAY_MODE_STORAGE_KEY = "flightop.displayMode";
+const DISPLAY_PREFS_STORAGE_KEY = "flightop.displayPrefs";
+
+function loadDisplayMode() {
+  try {
+    const saved = window.localStorage.getItem(DISPLAY_MODE_STORAGE_KEY);
+    return DISPLAY_MODES.some((mode) => mode.id === saved) ? saved : "classic";
+  } catch {
+    return "classic";
+  }
+}
+
+function loadDisplayPrefs() {
+  const defaults = { cycleViews: false, cycleSeconds: 60, motion: "system" };
+  try {
+    const saved = JSON.parse(window.localStorage.getItem(DISPLAY_PREFS_STORAGE_KEY) || "{}");
+    return {
+      cycleViews: saved.cycleViews === true,
+      cycleSeconds: [30, 60, 120, 300].includes(saved.cycleSeconds) ? saved.cycleSeconds : defaults.cycleSeconds,
+      motion: ["system", "reduced", "full"].includes(saved.motion) ? saved.motion : defaults.motion,
+    };
+  } catch {
+    return defaults;
+  }
+}
 
 const RADIUS_OPTIONS = [20, 40, 80, 120, 180, 250];
 
@@ -1045,6 +1083,16 @@ function WallAircraftDisplay({
 export default function App() {
   const [viewMode, setViewMode] = useState("wall");
   const [presentationMode, setPresentationMode] = useState(false);
+  const [displayMode, setDisplayMode] = useState(loadDisplayMode);
+  const [displayPrefs, setDisplayPrefs] = useState(loadDisplayPrefs);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const [lastSuccessAt, setLastSuccessAt] = useState(null);
+  const [feedError, setFeedError] = useState(null);
+  const kioskFullscreenRef = useRef(false);
+  const systemReducedMotion = usePrefersReducedMotion();
+  const reducedMotion = displayPrefs.motion === "reduced" || (displayPrefs.motion === "system" && systemReducedMotion);
+  const wakeLockState = useWakeLock(presentationMode);
+  const kioskIdle = useIdle(presentationMode && !pickerOpen, 3500);
   const [setupOpen, setSetupOpen] = useState(false);
   const [monitorArea, setMonitorArea] = useState(loadMonitorArea);
   const [drawMode, setDrawMode] = useState(false);
@@ -1060,7 +1108,9 @@ export default function App() {
   const [query, setQuery] = useState("");
   const [scanMode, setScanMode] = useState("nearest");
   const [autoRefresh, setAutoRefresh] = useState(true);
-  const [rotationPaused, setRotationPaused] = useState(false);
+  // Classic keeps its original auto-rotation. The newer display styles start with
+  // flight cycling off so the chosen flight stays on screen (toggle in Display).
+  const [rotationPaused, setRotationPaused] = useState(() => loadDisplayMode() !== "classic");
   const [hideGroundAircraft, setHideGroundAircraft] = useState(() => {
     try {
       const saved = window.localStorage.getItem(HIDE_GROUND_STORAGE_KEY);
@@ -1093,6 +1143,7 @@ export default function App() {
       }
 
       if (!data.ok) {
+        setFeedError(data.error || "Aircraft data failed.");
         setStatus(data.error || "Aircraft data failed.");
         setAircraft([]);
         setLastUpdated(data.fetchedAt || new Date().toISOString());
@@ -1105,8 +1156,11 @@ export default function App() {
 
       setAircraft(normalized);
       setLastUpdated(data.fetchedAt || new Date().toISOString());
+      setLastSuccessAt(Date.now());
+      setFeedError(null);
       setStatus(`${normalized.length} aircraft loaded around ${monitorArea.label}`);
     } catch (error) {
+      setFeedError(error.message);
       setStatus(`Could not load aircraft: ${error.message}`);
     }
   }, [monitorArea]);
@@ -1129,6 +1183,20 @@ export default function App() {
   const followedAircraft = useMemo(() => {
     return findFollowedAircraft(aircraft, followTarget);
   }, [aircraft, followTarget]);
+
+  // Keep the same aircraft on screen when a 15 s refresh re-sorts the list,
+  // instead of whichever aircraft now happens to sit at the same index.
+  const previousWallAircraftRef = useRef(wallAircraft);
+  useLayoutEffect(() => {
+    const previous = previousWallAircraftRef.current;
+    previousWallAircraftRef.current = wallAircraft;
+    if (previous === wallAircraft || followTarget) return;
+    const previousId = previous[activeIndex]?.id;
+    if (!previousId) return;
+    const nextIndex = wallAircraft.findIndex((plane) => plane.id === previousId);
+    if (nextIndex >= 0 && nextIndex !== activeIndex) setActiveIndex(nextIndex);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wallAircraft]);
 
   const selectedAircraft = followTarget
     ? followedAircraft
@@ -1389,6 +1457,91 @@ export default function App() {
   }, [presentationMode]);
 
   useEffect(() => {
+    try {
+      window.localStorage.setItem(DISPLAY_MODE_STORAGE_KEY, displayMode);
+    } catch {
+      // localStorage can be unavailable in private or restricted browser contexts.
+    }
+  }, [displayMode]);
+
+  useEffect(() => {
+    try {
+      window.localStorage.setItem(DISPLAY_PREFS_STORAGE_KEY, JSON.stringify(displayPrefs));
+    } catch {
+      // localStorage can be unavailable in private or restricted browser contexts.
+    }
+  }, [displayPrefs]);
+
+  // Optional display-style cycling (off by default). It never changes the selected flight.
+  useEffect(() => {
+    if (!displayPrefs.cycleViews || viewMode !== "wall" || pickerOpen) return undefined;
+    const ids = DISPLAY_MODES.map((mode) => mode.id);
+    const timer = window.setInterval(() => {
+      setDisplayMode((current) => ids[(ids.indexOf(current) + 1) % ids.length]);
+    }, displayPrefs.cycleSeconds * 1000);
+    return () => window.clearInterval(timer);
+  }, [displayPrefs.cycleViews, displayPrefs.cycleSeconds, viewMode, pickerOpen]);
+
+  useEffect(() => {
+    if (viewMode !== "wall") return undefined;
+    function handleKey(event) {
+      const tag = (event.target && event.target.tagName) || "";
+      if (/INPUT|SELECT|TEXTAREA/.test(tag) || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.key === "]" || event.key === "[") {
+        const ids = DISPLAY_MODES.map((mode) => mode.id);
+        const step = event.key === "]" ? 1 : -1;
+        setDisplayMode((current) => ids[(ids.indexOf(current) + step + ids.length) % ids.length]);
+      } else if (event.key === "d" || event.key === "D") {
+        setPickerOpen(true);
+      }
+    }
+    window.addEventListener("keydown", handleKey);
+    return () => window.removeEventListener("keydown", handleKey);
+  }, [viewMode]);
+
+  // Leaving presentation by any route also leaves browser full screen.
+  useEffect(() => {
+    if (!presentationMode && kioskFullscreenRef.current) {
+      kioskFullscreenRef.current = false;
+      exitFullscreen();
+    }
+  }, [presentationMode]);
+
+  useEffect(() => {
+    function handleFullscreenChange() {
+      if (!isFullscreen() && kioskFullscreenRef.current) {
+        kioskFullscreenRef.current = false;
+        setPresentationMode(false);
+      }
+    }
+    document.addEventListener("fullscreenchange", handleFullscreenChange);
+    document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
+    return () => {
+      document.removeEventListener("fullscreenchange", handleFullscreenChange);
+      document.removeEventListener("webkitfullscreenchange", handleFullscreenChange);
+    };
+  }, []);
+
+  function changeDisplayMode(id) {
+    setDisplayMode(id);
+    setViewMode("wall");
+  }
+
+  function startKiosk() {
+    setPickerOpen(false);
+    setViewMode("wall");
+    setPresentationMode(true);
+    if (fullscreenSupported()) {
+      kioskFullscreenRef.current = true;
+      requestFullscreen();
+    }
+  }
+
+  function updateDisplayPrefs(patch) {
+    setDisplayPrefs((prefs) => ({ ...prefs, ...patch }));
+  }
+
+  useEffect(() => {
     if (activeIndex < wallAircraft.length) return;
     setActiveIndex(0);
   }, [activeIndex, wallAircraft.length]);
@@ -1402,15 +1555,20 @@ export default function App() {
   }, [followTarget, rotationPaused, wallAircraft.length]);
 
   return (
-    <main className={`app ${viewMode}-mode ${presentationMode ? "presentation-mode" : ""}`}>
+    <main className={`app ${viewMode}-mode ${presentationMode ? "presentation-mode" : ""} display-${displayMode} ${reducedMotion ? "motion-reduced" : ""}`}>
       {presentationMode && (
-        <button
-          className="presentation-exit"
-          onClick={() => setPresentationMode(false)}
-          aria-label="Back to Wall Mode"
-        >
-          <span aria-hidden="true">←</span> Wall Mode
-        </button>
+        <div className={`kiosk-controls ${kioskIdle ? "is-idle" : ""}`}>
+          <button className="presentation-exit kiosk-display" onClick={() => setPickerOpen(true)} aria-label="Change display style">
+            {modeLabel(displayMode)}
+          </button>
+          <button
+            className="presentation-exit kiosk-exit"
+            onClick={() => setPresentationMode(false)}
+            aria-label="Exit presentation and return to Wall Mode"
+          >
+            <span aria-hidden="true">×</span> Exit
+          </button>
+        </div>
       )}
       <header className="app-header">
         <div className="brand-lockup">
@@ -1448,11 +1606,23 @@ export default function App() {
               <span className="mode-glyph presentation-glyph" aria-hidden="true" /> Presentation
             </button>
           )}
+          <button
+            className="display-picker-button"
+            onClick={() => setPickerOpen(true)}
+            aria-haspopup="dialog"
+            aria-expanded={pickerOpen}
+          >
+            <span className="mode-glyph display-glyph" aria-hidden="true" /> Display: <b>{modeLabel(displayMode)}</b>
+          </button>
+          <button onClick={startKiosk} title="Full-screen kiosk for wall displays">
+            <span className="mode-glyph kiosk-glyph" aria-hidden="true" /> Kiosk
+          </button>
         </nav>
       </header>
 
       {viewMode === "wall" ? (
         <section className="wall-layout" aria-label="Flyover wall mode">
+          {displayMode === "classic" ? (
           <WallAircraftDisplay
             activeScanMode={activeScanMode}
             displayedAircraftCount={wallAircraft.length}
@@ -1470,6 +1640,23 @@ export default function App() {
             selectedAtc={selectedAtc}
             status={status}
           />
+          ) : (
+            <Suspense fallback={<section className="dm-loading">Loading display…</section>}>
+              <DisplayStage
+                mode={displayMode}
+                plane={selectedAircraft}
+                aircraft={wallAircraft}
+                boardAircraft={wallAircraft}
+                monitorArea={monitorArea}
+                feed={{ lastSuccessAt, error: feedError, autoRefresh }}
+                followTarget={followTarget}
+                reducedMotion={reducedMotion}
+                onSelectPlane={selectPlane}
+                scanLabel={activeScanMode.label}
+                routeFits={routeCandidateFitsAircraft}
+              />
+            </Suspense>
+          )}
 
           {!presentationMode && (
             <>
@@ -1810,6 +1997,23 @@ export default function App() {
           </aside>
         </section>
       )}
+      <DisplayPicker
+        open={pickerOpen}
+        onClose={() => setPickerOpen(false)}
+        mode={displayMode}
+        onModeChange={changeDisplayMode}
+        cycleViews={displayPrefs.cycleViews}
+        onCycleViewsChange={(value) => updateDisplayPrefs({ cycleViews: value })}
+        cycleSeconds={displayPrefs.cycleSeconds}
+        onCycleSecondsChange={(value) => updateDisplayPrefs({ cycleSeconds: value })}
+        cycleFlights={!rotationPaused && !followTarget}
+        onCycleFlightsChange={(value) => setRotationPaused(!value)}
+        motion={displayPrefs.motion}
+        onMotionChange={(value) => updateDisplayPrefs({ motion: value })}
+        onStartKiosk={startKiosk}
+        fullscreenAvailable={fullscreenSupported()}
+        wakeLockState={wakeLockState}
+      />
     </main>
   );
 }
